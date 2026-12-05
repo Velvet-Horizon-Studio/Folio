@@ -1,6 +1,7 @@
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, memo } from 'react'
 import { requestThumbnail, peekThumbnail, setThumbnailOnScreen } from '../thumbnails'
 import BulkResize from './BulkResize'
+import { displayOrder } from '../order'
 import './ThumbnailBrowser.css'
 
 function basename(p) {
@@ -71,8 +72,6 @@ function blocksInRange(blocks, from, to) {
   for (let i = lo; i < blocks.length && blocks[i].top <= to; i++) out.push(blocks[i])
   return out
 }
-
-const collator = new Intl.Collator()
 
 // Individual thumbnail with lazy load, rename, delete, selection, and metadata.
 // Memoized: moving to another image re-renders only the two thumbnails involved.
@@ -230,14 +229,10 @@ export default memo(function ThumbnailBrowser({ images, currentIndex, onJumpTo, 
   // Images grouped by folder (in folder-list order), each group sorted by path. While
   // searching, only the matches.
   const groups = useMemo(() => {
-    const folderOrder = new Map((folders ?? []).map((f, i) => [f.path, i]))
-    const sorted = images
-      .map((img, i) => ({ ...img, globalIndex: i }))
-      .filter((img) => !matches || matches.has(img.path))
-      .sort((a, b) =>
-        (folderOrder.get(a.folder) ?? 999) - (folderOrder.get(b.folder) ?? 999)
-        || collator.compare(a.path, b.path)
-      )
+    // The same order the arrow keys and the slideshow follow (order.js)
+    const sorted = displayOrder(images, folders)
+      .filter((i) => !matches || matches.has(images[i].path))
+      .map((i) => ({ ...images[i], globalIndex: i }))
     const map = new Map()
     for (const img of sorted) {
       if (!map.has(img.folder)) map.set(img.folder, [])

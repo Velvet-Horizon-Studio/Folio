@@ -6,6 +6,7 @@ import Controls from './components/Controls'
 import HelpOverlay from './components/HelpOverlay'
 import ImageEditor from './components/ImageEditor'
 import { forgetThumbnails } from './thumbnails'
+import { displayOrder } from './order'
 import './styles/App.css'
 
 
@@ -13,16 +14,28 @@ import './styles/App.css'
 const normPath = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
 // Index of the next image in direction dir (±1), skipping images outside the search
-// results (matches: Set of paths, or null when not searching)
-function stepIndex(list, matches, i, dir) {
+// results (matches: Set of paths, or null when not searching). `nav` is the order to
+// step through: { order: indexes in display order, pos: index → position in it }, or
+// null to step through the list itself (shuffle).
+function stepIndex(list, matches, i, dir, nav) {
   const n = list.length
   if (n === 0) return 0
-  if (!matches) return (((i + dir) % n) + n) % n
+  const p = nav ? nav.pos[i] : i
   for (let k = 1; k <= n; k++) {
-    const j = (((i + dir * k) % n) + n) % n
-    if (matches.has(list[j].path)) return j
+    const q = (((p + dir * k) % n) + n) % n
+    const j = nav ? nav.order[q] : q
+    if (!matches || matches.has(list[j].path)) return j
   }
   return i
+}
+
+// Navigation order: the grid's order, except in shuffle mode (the shuffled list)
+function makeNav(images, folders, shuffled) {
+  if (shuffled || images.length === 0) return null
+  const order = displayOrder(images, folders)
+  const pos = new Int32Array(images.length)
+  order.forEach((idx, p) => { pos[idx] = p })
+  return { order, pos }
 }
 
 function shuffle(arr) {
@@ -56,7 +69,11 @@ export default function App() {
   const sidebarResizing = useRef(false)
   const timerRef = useRef(null)
   const configReady = useRef(false)
+  // The image last shown (from config at startup): saved as lastImagePath, used by
+  // "resume", and kept while the list is empty (every folder off, scan running)
   const lastImagePathRef = useRef(null)
+  const startedRef = useRef(false) // the startup choice has been applied
+  const scanSeq = useRef(0)
   // Refs kept in sync so IPC callbacks (set up once) always see current values
   const imagesRef = useRef([])
   const currentIndexRef = useRef(0)
@@ -75,6 +92,7 @@ export default function App() {
   const [matches, setMatches] = useState(null)
   const [searching, setSearching] = useState(false)
   const matchesRef = useRef(null)
+  const navRef = useRef(null)
   const searchSeq = useRef(0)
   const searchInputRef = useRef(null)
 
@@ -113,9 +131,10 @@ export default function App() {
       folders, intervalMs, shuffled, transition, transitionDuration,
       sidebarTab, sidebarWidth, thumbSize, startupBehavior, keepAwake,
     }
-    // Only overwrite lastImagePath once images are loaded so we don't
-    // clobber the saved path during the async scan on startup
-    if (images.length > 0) payload.lastImagePath = images[currentIndex]?.path ?? null
+    // While the list is empty (the scan at startup, every folder off) the image shown
+    // last is kept, so "resume" still finds it next time
+    if (images.length > 0 && images[currentIndex]) lastImagePathRef.current = images[currentIndex].path
+    if (lastImagePathRef.current) payload.lastImagePath = lastImagePathRef.current
     window.folio.saveConfig(payload)
   }, [folders, intervalMs, shuffled, transition, transitionDuration,
       sidebarTab, sidebarWidth, thumbSize, startupBehavior, keepAwake, currentIndex, images])
@@ -177,32 +196,28 @@ export default function App() {
     }
     window.folio.watchFolders(activePaths)
     setLoading(true)
+    const seq = ++scanSeq.current
+    // The image to stay on: the one shown now (or last, if the list is empty)
+    const keepPath = imagesRef.current[currentIndexRef.current]?.path ?? lastImagePathRef.current
     window.folio.scanImages(activePaths).then((imgs) => {
+      if (seq !== scanSeq.current) return // a newer scan is on its way
       const list = shuffled ? shuffle(imgs) : imgs
       setImages(list)
-      const behavior = startupBehaviorRef.current
-      const savedPath = lastImagePathRef.current
-      lastImagePathRef.current = null
-      const dropped = takePendingJump(list)
-      if (dropped >= 0) {
-        setCurrentIndex(dropped)
-      } else if (behavior === 'resume' && savedPath) {
-        const norm = (p) => p.replace(/\\/g, '/').toLowerCase()
-        const idx = list.findIndex((img) => norm(img.path) === norm(savedPath))
-        setCurrentIndex(idx >= 0 ? idx : 0)
-      } else if (behavior === 'last') {
-        // Find the visually-last image respecting folder order, then locate in (possibly shuffled) list
-        const folderOrder = new Map(folders.map((f, i) => [f.path, i]))
-        const sorted = [...imgs].sort(
-          (a, b) => (folderOrder.get(a.folder) ?? 999) - (folderOrder.get(b.folder) ?? 999)
-                 || a.path.localeCompare(b.path)
-        )
-        const lastPath = sorted[sorted.length - 1]?.path
-        const idx = lastPath ? list.findIndex((img) => img.path === lastPath) : list.length - 1
-        setCurrentIndex(idx >= 0 ? idx : list.length - 1)
-      } else {
-        setCurrentIndex(0)
+      // First and last mean the grid's first and last thumbnail (also when shuffled)
+      const order = displayOrder(list, folders)
+      const find = (p) => p ? list.findIndex((img) => normPath(img.path) === normPath(p)) : -1
+      let idx = takePendingJump(list)
+      if (idx < 0 && !startedRef.current) {
+        // At startup: the Startup setting
+        const behavior = startupBehaviorRef.current
+        if (behavior === 'resume') idx = find(lastImagePathRef.current)
+        else if (behavior === 'last') idx = order[order.length - 1] ?? -1
+      } else if (idx < 0) {
+        // Later (a folder switched on or off, shuffle toggled): stay on the same image
+        idx = find(keepPath)
       }
+      setCurrentIndex(idx >= 0 ? idx : order[0] ?? 0)
+      startedRef.current = true
       setLoading(false)
     })
   }, [folders, shuffled])
@@ -233,7 +248,7 @@ export default function App() {
     clearInterval(timerRef.current)
     if (isPlaying && images.length > 1) {
       timerRef.current = setInterval(() => {
-        setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, 1))
+        setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, 1, navRef.current))
       }, intervalMs)
     }
     return () => clearInterval(timerRef.current)
@@ -294,12 +309,12 @@ export default function App() {
 
   const handlePrev = useCallback(() => {
     setIsPlaying(false)
-    setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, -1))
+    setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, -1, navRef.current))
   }, [])
 
   const handleNext = useCallback(() => {
     setIsPlaying(false)
-    setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, 1))
+    setCurrentIndex((i) => stepIndex(imagesRef.current, matchesRef.current, i, 1, navRef.current))
   }, [])
 
   // Search the loaded images' metadata as the query is typed (and again when the list
@@ -332,8 +347,9 @@ export default function App() {
     if (!matches || matches.size === 0) return
     const list = imagesRef.current
     if (matches.has(list[currentIndexRef.current]?.path)) return
-    const first = list.findIndex((img) => matches.has(img.path))
-    if (first >= 0) setCurrentIndex(first)
+    const order = navRef.current?.order ?? list.map((_, i) => i)
+    const first = order.find((i) => matches.has(list[i].path))
+    if (first !== undefined) setCurrentIndex(first)
   }, [matches])
 
   const handleSearchChange = useCallback((e) => {
@@ -562,19 +578,23 @@ export default function App() {
   }), [])
 
   const currentImage = images[currentIndex] || null
+  const nav = useMemo(() => makeNav(images, folders, shuffled), [images, folders, shuffled])
+  navRef.current = nav
   // The images an arrow key or the slideshow shows next, decoded ahead of time
-  const nextIdx = stepIndex(images, matches, currentIndex, 1)
-  const prevIdx = stepIndex(images, matches, currentIndex, -1)
+  const nextIdx = stepIndex(images, matches, currentIndex, 1, nav)
+  const prevIdx = stepIndex(images, matches, currentIndex, -1, nav)
   const nextPath = nextIdx !== currentIndex ? images[nextIdx]?.path : undefined
   const prevPath = prevIdx !== currentIndex && prevIdx !== nextIdx ? images[prevIdx]?.path : undefined
   const preload = useMemo(() => [nextPath, prevPath].filter(Boolean).map((path) => ({ path, version: editVersions[path] })),
     [nextPath, prevPath, editVersions])
-  // While searching, the counters show the position among the results
-  const matchIndexes = useMemo(() => matches
-    ? images.reduce((acc, img, i) => { if (matches.has(img.path)) acc.push(i); return acc }, [])
-    : null, [matches, images])
-  const viewTotal = matchIndexes ? matchIndexes.length : images.length
-  const viewIndex = matchIndexes ? Math.max(0, matchIndexes.indexOf(currentIndex)) : currentIndex
+  // The counters show the position in the navigation order, among the results while
+  // searching
+  const viewList = useMemo(() => {
+    const order = nav?.order ?? images.map((_, i) => i)
+    return matches ? order.filter((i) => matches.has(images[i].path)) : order
+  }, [nav, matches, images])
+  const viewTotal = viewList.length
+  const viewIndex = Math.max(0, viewList.indexOf(currentIndex))
 
   return (
     <div
@@ -604,7 +624,7 @@ export default function App() {
             <div className="app-brand">
               <div className="app-name-row">
                 <span className="app-title">Folio</span>
-                <span className="app-version">v.1.2.3</span>
+                <span className="app-version">v.1.2.4</span>
               </div>
               <div className="app-tagline">Your images, beautifully kept.</div>
             </div>

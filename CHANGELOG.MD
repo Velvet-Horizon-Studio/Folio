@@ -4,6 +4,21 @@ All notable changes to Folio are documented here.
 
 ---
 
+## [1.2.4] — 2026-12-05
+
+### Added
+- **Rotate in the editor.** "Edit / Adjust…" has a Rotate section at the top of both tabs: turn the picture 90° either way, flip it horizontally or vertically, and straighten a tilted horizon with a slider (up to 45°; the picture is trimmed to the largest rectangle inside it, so no corners are left empty). Rotation is saved with any crop, resize and adjustments, and Overwrite turns the file itself, keeping PNG generation parameters.
+
+### Improved
+- **Wider scroll bars** (10 px instead of 6), a little brighter, with a thumb that stays long enough to grab in folders with thousands of pictures.
+
+### Fixed
+- **Arrow keys skipped thumbnails.** → and ← (and the slideshow) now always go to the next thumbnail in the grid. Before, they followed a different sort order, so in folders mixing upper and lower case names, or names with spaces, underscores, hyphens or accents, they could jump several thumbnails at a time; pictures added or renamed while Folio was open were also out of step. The image counter now matches the grid position too, and "Start from the first image" opens the first thumbnail.
+- **Startup and the current image.** Switching a folder on or off, or turning shuffle on or off, no longer jumps the viewer back to the first (or last) image; it stays on the picture you were looking at. "Resume last image" opens the first thumbnail when the saved picture no longer exists, and it now remembers the picture even after a session with every folder switched off, or when Folio is closed before a folder finishes loading.
+- **Transitions.** Moving on while a transition was still playing (a quick arrow key, or a slideshow faster than the transition) made the half-shown picture vanish and brought back the one before it; with a slideshow faster than the transition, the first picture stayed stuck behind every other one. Now the pictures on screen fade out smoothly from wherever they were. When a portrait follows a landscape (or the other way round), the old picture beside the new one fades out with it instead of disappearing all at once at the end. Pictures no longer keep a leftover effect after the transition (Flip and Blur left one, which could soften zoomed-in pictures).
+
+---
+
 ## [1.2.3] — 2026-11-20
 
 ### Added

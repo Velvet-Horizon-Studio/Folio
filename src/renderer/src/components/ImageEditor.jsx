@@ -106,6 +106,40 @@ function rectFromEdge(start, edge, dx, dy, ratio, W, H) {
   return { x, y: edge === 's' ? ay : ay - h, w, h }
 }
 
+// Orientation: quarter turns clockwise, flips, then a straighten angle (degrees,
+// clockwise) on top: the image is transformed by R(angle) · Flip · R(turns × 90°)
+const UPRIGHT = { turns: 0, flipH: false, flipV: false, angle: 0 }
+const isUpright = (o) => !o.turns && !o.flipH && !o.flipV && !o.angle
+
+const STRAIGHTEN = { label: 'Straighten', min: -45, max: 45, step: 0.1, format: (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}°` }
+
+// Size of the edited image: quarter turns swap the sides, and straightening crops to
+// the largest rectangle of the same proportions inside the tilted image (minus a
+// pixel each side, so no transparent edge pixels are left), so no corners are empty
+function orientedSize(w0, h0, o) {
+  const [w1, h1] = o.turns % 2 ? [h0, w0] : [w0, h0]
+  if (!o.angle) return { w: w1, h: h1 }
+  const a = Math.abs(o.angle) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a)
+  const k = Math.min(w1 / (w1 * c + h1 * s), h1 / (w1 * s + h1 * c))
+  return { w: Math.max(1, Math.floor(w1 * k) - 2), h: Math.max(1, Math.floor(h1 * k) - 2) }
+}
+
+// The oriented image drawn at tw × th. `src` is the original image at any
+// resolution; w0 × h0 is the original's full size.
+function drawOriented(src, w0, h0, o, tw, th) {
+  const { w, h } = orientedSize(w0, h0, o)
+  const canvas = new OffscreenCanvas(tw, th)
+  const ctx = canvas.getContext('2d')
+  ctx.imageSmoothingQuality = 'high'
+  ctx.translate(tw / 2, th / 2)
+  ctx.scale(tw / w, th / h)
+  ctx.rotate(o.angle * Math.PI / 180)
+  ctx.scale(o.flipH ? -1 : 1, o.flipV ? -1 : 1)
+  ctx.rotate(o.turns * Math.PI / 2)
+  ctx.drawImage(src, -w0 / 2, -h0 / 2, w0, h0)
+  return canvas
+}
+
 // High-quality downscale: halve in steps until within 2× of the target, then the
 // final draw. Single-pass canvas scaling aliases badly on big reductions.
 function renderOutput(bitmap, crop, outW, outH, fillWhite) {
@@ -168,6 +202,7 @@ function Slider({ item, value, onChange }) {
         type="range"
         min={item.min}
         max={item.max}
+        step={item.step ?? 1}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
         // The track fills from 0, so the direction of a change reads at a glance
@@ -179,7 +214,9 @@ function Slider({ item, value, onChange }) {
 
 export default function ImageEditor({ path, onClose, onSaved }) {
   const [bitmap, setBitmap] = useState(null)
-  const [previewUrl, setPreviewUrl] = useState(null)
+  const [orient, setOrient] = useState(UPRIGHT)
+  const [mapBase, setMapBase] = useState(null) // ≤512 px copy of the original, for the maps
+  const [previewBase, setPreviewBase] = useState(null) // screen-sized copy of the original
   const [maps, setMaps] = useState(null)
   const [error, setError] = useState(null)
   const [tab, setTab] = useState('crop') // 'crop' | 'adjust'
@@ -204,15 +241,18 @@ export default function ImageEditor({ path, onClose, onSaved }) {
   const dragRef = useRef(null)
   const rendererRef = useRef(null)
 
-  const W = bitmap?.width ?? 0
-  const H = bitmap?.height ?? 0
+  // The original's size, and the edited (oriented) image's: crop, resize and the
+  // preview all work on the oriented image
+  const W0 = bitmap?.width ?? 0
+  const H0 = bitmap?.height ?? 0
+  const { w: W, h: H } = bitmap ? orientedSize(W0, H0, orient) : { w: 0, h: 0 }
+  const upright = isUpright(orient)
   const ratio = aspect === 'free' ? null : aspect === 'original' ? W / H : aspect
 
   // Decode through a Blob (not a file:// URL) so the canvas stays untainted and every
   // format Chromium knows — WebP, AVIF, GIF — works
   useEffect(() => {
     let cancelled = false
-    let url = null
     ;(async () => {
       try {
         const bytes = await window.folio.readImageBytes(path)
@@ -221,21 +261,36 @@ export default function ImageEditor({ path, onClose, onSaved }) {
         // Straight (not premultiplied) alpha, so WebGL gets exact colors at soft edges
         const bm = await createImageBitmap(blob, { premultiplyAlpha: 'none' })
         if (cancelled) { bm.close(); return }
-        url = URL.createObjectURL(blob)
-        setMaps(luminanceMaps(bm))
+        const s = Math.min(1, 512 / Math.max(bm.width, bm.height))
+        setMapBase(renderOutput(bm, { x: 0, y: 0, w: bm.width, h: bm.height },
+          Math.max(1, Math.round(bm.width * s)), Math.max(1, Math.round(bm.height * s)), false))
         setBitmap(bm)
-        setPreviewUrl(url)
         setCrop({ x: 0, y: 0, w: bm.width, h: bm.height })
         setOut({ w: bm.width, h: bm.height })
       } catch (err) {
         if (!cancelled) setError(err?.message || String(err))
       }
     })()
-    return () => {
-      cancelled = true
-      if (url) URL.revokeObjectURL(url)
-    }
+    return () => { cancelled = true }
   }, [path])
+
+  // Luminance maps of the oriented image, from the small copy (identical for the
+  // preview and the export). While the straighten slider moves they follow shortly after.
+  const mapsReady = useRef(false)
+  useEffect(() => {
+    if (!mapBase) return
+    const make = () => {
+      if (isUpright(orient)) { setMaps(luminanceMaps(mapBase)); return }
+      // Same proportions as the full-size oriented image
+      const { width: w0, height: h0 } = bitmap
+      const { w, h } = orientedSize(w0, h0, orient)
+      const s = Math.min(1, 512 / Math.max(w, h))
+      setMaps(luminanceMaps(drawOriented(mapBase, w0, h0, orient, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)))))
+    }
+    if (!mapsReady.current) { mapsReady.current = true; make(); return }
+    const t = setTimeout(make, 120)
+    return () => clearTimeout(t)
+  }, [mapBase, orient])
 
   useEffect(() => () => bitmap?.close(), [bitmap])
 
@@ -276,14 +331,26 @@ export default function ImageEditor({ path, onClose, onSaved }) {
   const dpr = window.devicePixelRatio || 1
   const pw = Math.min(W, Math.max(1, Math.round(W * scale * dpr)))
   const ph = Math.min(H, Math.max(1, Math.round(H * scale * dpr)))
+  // A copy of the original a bit larger than the stage (straightening zooms in), so
+  // turning and straightening redraw from it instantly. Rebuilt after a window resize
+  // settles; the first one is immediate.
+  const baseScale = W0 && stage.w ? Math.min(1, (Math.max(stage.w, stage.h) * dpr * 1.25) / Math.max(W0, H0)) : 0
+  const bw = Math.max(1, Math.round(W0 * baseScale))
+  const bh = Math.max(1, Math.round(H0 * baseScale))
   useEffect(() => {
-    if (!bitmap || !scale) return
-    // Rebuilt after a window resize settles; the first one is immediate
+    if (!bitmap || !baseScale) return
     const t = setTimeout(() => {
-      setPreviewSrc(pw === W && ph === H ? bitmap : renderOutput(bitmap, { x: 0, y: 0, w: W, h: H }, pw, ph, false))
-    }, previewSrc ? 150 : 0)
+      setPreviewBase(bw === W0 && bh === H0 ? bitmap : renderOutput(bitmap, { x: 0, y: 0, w: W0, h: H0 }, bw, bh, false))
+    }, previewBase ? 150 : 0)
     return () => clearTimeout(t)
-  }, [bitmap, pw, ph]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [bitmap, bw, bh]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!previewBase || !scale) return
+    setPreviewSrc(upright && previewBase.width === pw && previewBase.height === ph
+      ? previewBase
+      : drawOriented(previewBase, W0, H0, orient, pw, ph))
+  }, [previewBase, orient, pw, ph]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // WebGL renderer on the preview canvas, fed the preview copy
   useEffect(() => {
@@ -295,6 +362,8 @@ export default function ImageEditor({ path, onClose, onSaved }) {
         r?.dispose()
         r = createAdjustRenderer(canvas, maps)
         rendererRef.current = r
+      } else {
+        r.setMaps(maps)
       }
       canvas.width = previewSrc.width
       canvas.height = previewSrc.height
@@ -310,6 +379,15 @@ export default function ImageEditor({ path, onClose, onSaved }) {
     rendererRef.current?.dispose()
     rendererRef.current = null
   }, [])
+
+  // Without WebGL the preview is drawn plainly (crop, resize and rotation still work)
+  useEffect(() => {
+    const canvas = imgRef.current
+    if (!glError || !canvas || !previewSrc) return
+    canvas.width = previewSrc.width
+    canvas.height = previewSrc.height
+    canvas.getContext('2d').drawImage(previewSrc, 0, 0)
+  }, [glError, previewSrc, scale])
 
   // Redraw on every change; the vignette follows the crop
   useEffect(() => {
@@ -366,6 +444,26 @@ export default function ImageEditor({ path, onClose, onSaved }) {
     dragRef.current = null
   }
 
+  // A new orientation changes the image's size: the crop starts over (keeping the
+  // aspect ratio choice)
+  function applyOrient(next) {
+    setOrient(next)
+    const { w, h } = orientedSize(W0, H0, next)
+    const r = aspect === 'free' ? null : aspect === 'original' ? w / h : aspect
+    setCrop(r ? fitRatio(r, w, h) : { x: 0, y: 0, w, h })
+  }
+
+  // Turning or flipping acts on the image as it's shown: with one flip applied, the
+  // stored quarter turn goes the other way, and a flip mirrors the straighten angle
+  function rotate(dir) {
+    const mirrored = orient.flipH !== orient.flipV
+    applyOrient({ ...orient, turns: (((orient.turns + (mirrored ? -dir : dir)) % 4) + 4) % 4 })
+  }
+
+  function flip(axis) {
+    applyOrient({ ...orient, [axis]: !orient[axis], angle: -orient.angle })
+  }
+
   function handleAspect(value) {
     setAspect(value)
     const r = value === 'free' ? null : value === 'original' ? W / H : value
@@ -401,8 +499,9 @@ export default function ImageEditor({ path, onClose, onSaved }) {
 
   function handleReset() {
     setAspect('free')
-    setCrop({ x: 0, y: 0, w: W, h: H })
-    setOut({ w: W, h: H })
+    setOrient(UPRIGHT)
+    setCrop({ x: 0, y: 0, w: W0, h: H0 })
+    setOut({ w: W0, h: H0 })
     setOutTouched(false)
     setLockOut(true)
     resetAdjust()
@@ -432,12 +531,14 @@ export default function ImageEditor({ path, onClose, onSaved }) {
     let exportRenderer = null
     try {
       const fmt = FORMATS.find((f) => f.value === format)
-      // Adjustments render the crop at full resolution first; the resize follows
-      let source = bitmap, region = crop
+      // The oriented image at full resolution, then adjustments render the crop of it;
+      // the resize follows
+      const oriented = upright ? bitmap : drawOriented(bitmap, W0, H0, orient, W, H)
+      let source = oriented, region = crop
       if (!isNeutral(adjust)) {
         const full = new OffscreenCanvas(crop.w, crop.h)
         exportRenderer = createAdjustRenderer(full, maps)
-        exportRenderer.setImage(bitmap, { w: W, h: H })
+        exportRenderer.setImage(oriented, { w: W, h: H })
         const uv = { x: crop.x / W, y: crop.y / H, w: crop.w / W, h: crop.h / H }
         exportRenderer.render(adjust, uv, uv)
         source = full
@@ -465,7 +566,7 @@ export default function ImageEditor({ path, onClose, onSaved }) {
   const canOverwrite = fileFormat !== null && format === fileFormat
   const isFullImage = crop && crop.x === 0 && crop.y === 0 && crop.w === W && crop.h === H
   const adjusted = !isNeutral(adjust)
-  const unchanged = isFullImage && out.w === W && out.h === H && !adjusted
+  const unchanged = isFullImage && out.w === W && out.h === H && !adjusted && upright
   const cropTab = tab === 'crop'
 
   return (
@@ -480,7 +581,7 @@ export default function ImageEditor({ path, onClose, onSaved }) {
           <div className="ie-stage" ref={stageRef}>
             {error && <div className="ie-message">{error}</div>}
             {!error && !bitmap && <div className="ie-message">Loading…</div>}
-            {bitmap && previewUrl && scale > 0 && crop && (
+            {bitmap && scale > 0 && crop && (
               <div
                 ref={canvasRef}
                 className={`ie-canvas${cropTab ? '' : ' ie-canvas-adjust'}`}
@@ -491,9 +592,8 @@ export default function ImageEditor({ path, onClose, onSaved }) {
                 onPointerUp={endDrag}
                 onPointerCancel={endDrag}
               >
-                {glError
-                  ? <img ref={imgRef} src={previewUrl} alt="" draggable={false} />
-                  : <canvas ref={imgRef} />}
+                {/* Separate elements: a canvas that failed to get WebGL may not give 2D */}
+                {glError ? <canvas key="2d" ref={imgRef} /> : <canvas key="gl" ref={imgRef} />}
                 {/* Four panels dim everything outside the crop */}
                 <div className="ie-shade" style={{ left: 0, top: 0, right: 0, height: crop.y * scale }} />
                 <div className="ie-shade" style={{ left: 0, right: 0, top: (crop.y + crop.h) * scale, bottom: 0 }} />
@@ -532,6 +632,19 @@ export default function ImageEditor({ path, onClose, onSaved }) {
             </div>
 
             <div className="ie-panel-scroll">
+              <div className="ie-section-title">Rotate</div>
+              <div className="ie-aspects">
+                <button className="ie-chip" onClick={() => rotate(-1)} disabled={!bitmap} title="Rotate 90° counterclockwise">↺ 90°</button>
+                <button className="ie-chip" onClick={() => rotate(1)} disabled={!bitmap} title="Rotate 90° clockwise">↻ 90°</button>
+                <button className={`ie-chip${orient.flipH ? ' active' : ''}`} onClick={() => flip('flipH')} disabled={!bitmap} title="Flip horizontally (mirror)">⇆ Flip</button>
+                <button className={`ie-chip${orient.flipV ? ' active' : ''}`} onClick={() => flip('flipV')} disabled={!bitmap} title="Flip vertically">⇅ Flip</button>
+              </div>
+              <Slider
+                item={STRAIGHTEN}
+                value={orient.angle}
+                onChange={(v) => bitmap && applyOrient({ ...orient, angle: Math.round(v * 10) / 10 })}
+              />
+
               {cropTab ? (
                 <>
                   <div className="ie-section-title">Crop</div>
@@ -636,7 +749,7 @@ export default function ImageEditor({ path, onClose, onSaved }) {
 
             <div className="ie-panel-footer">
               <div className="ie-summary">
-                {bitmap && <>Original {W} × {H}<br />Output <strong>{out.w} × {out.h}</strong> {format.toUpperCase()}{adjusted ? ', adjusted' : ''}</>}
+                {bitmap && <>Original {W0} × {H0}<br />Output <strong>{out.w} × {out.h}</strong> {format.toUpperCase()}{upright ? '' : ', rotated'}{adjusted ? ', adjusted' : ''}</>}
               </div>
 
               <div className="ie-actions">

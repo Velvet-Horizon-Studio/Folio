@@ -331,9 +331,16 @@ export function createAdjustRenderer(canvas, maps) {
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
   const imgTex = makeTexture(gl, 0)
   const largeTex = makeTexture(gl, 1)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, maps.width, maps.height, 0, gl.RG, gl.FLOAT, maps.large)
   const mediumTex = makeTexture(gl, 2)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, maps.width, maps.height, 0, gl.RG, gl.FLOAT, maps.medium)
+  const uploadMaps = (m) => {
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, largeTex)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, m.width, m.height, 0, gl.RG, gl.FLOAT, m.large)
+    gl.activeTexture(gl.TEXTURE2)
+    gl.bindTexture(gl.TEXTURE_2D, mediumTex)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, m.width, m.height, 0, gl.RG, gl.FLOAT, m.medium)
+  }
+  uploadMaps(maps)
   gl.uniform1i(u('uImg'), 0)
   gl.uniform1i(u('uLarge'), 1)
   gl.uniform1i(u('uMedium'), 2)
@@ -355,6 +362,11 @@ export function createAdjustRenderer(canvas, maps) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, source)
       gl.uniform2f(u('uTexel'), 1 / source.width, 1 / source.height)
       gl.uniform2f(u('uFullSize'), fullSize.w, fullSize.h)
+    },
+
+    // New luminance maps (the image was rotated or flipped)
+    setMaps(m) {
+      uploadMaps(m)
     },
 
     render(p, rect, frame) {

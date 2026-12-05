@@ -1,13 +1,39 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { fileUrl } from '../backend'
 import './SlideShow.css'
 
-// Crossfade model: each image is rendered as its own absolutely-positioned layer.
-// When the image changes, the previous layer stays underneath as a solid backdrop
-// and the incoming layer animates in on top via a CSS @keyframes animation. Because
-// the enter animation uses `animation-fill-mode: both`, the incoming image holds its
-// start frame (opacity 0) from the very first paint — there is no transition baseline
-// to race, so a new image can never "appear instantly" without fading.
+// Crossfade model: each image is its own absolutely-positioned layer. When the image
+// changes, the new layer animates in on top while every layer under it fades out
+// with the same duration and easing. The layers blend with plus-lighter, so their
+// opacities add up: where they overlap the result is a true crossfade with no dark
+// dip halfway, and where the new image doesn't cover the old one (a portrait after a
+// landscape) the old one fades away instead of vanishing at the end.
+// A change that arrives mid-transition takes a snapshot of what is on screen: each
+// layer keeps fading out from its current opacity, frozen where it was, so nothing
+// jumps. The animations use the Web Animations API, started in a layout effect
+// before the first paint, so the incoming image never shows a frame at full opacity.
+// Every effect ends untransformed (no leftover transform or filter on the image).
+
+const MOTION = 'cubic-bezier(0.25, 0.46, 0.45, 0.94)'
+// The incoming image's first frame and easing (it ends at opacity 1, untransformed)
+const EFFECTS = {
+  fade:          { easing: 'ease', from: {} },
+  'slide-up':    { easing: MOTION, from: { transform: 'translateY(60px)' } },
+  'slide-down':  { easing: MOTION, from: { transform: 'translateY(-60px)' } },
+  'slide-left':  { easing: MOTION, from: { transform: 'translateX(60px)' } },
+  'slide-right': { easing: MOTION, from: { transform: 'translateX(-60px)' } },
+  'zoom-in':     { easing: 'cubic-bezier(0.16, 1, 0.3, 1)', from: { transform: 'scale(1.12)' } },
+  'zoom-out':    { easing: 'cubic-bezier(0.16, 1, 0.3, 1)', from: { transform: 'scale(0.88)' } },
+  blur:          { easing: 'ease', from: { filter: 'blur(18px)' }, to: { filter: 'blur(0px)' } },
+  rotate:        { easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)', from: { transform: 'rotate(8deg) scale(0.9)' } },
+  flip:          { easing: MOTION, from: { transform: 'perspective(1000px) rotateY(25deg)' }, to: { transform: 'perspective(1000px) rotateY(0deg)' } },
+}
+const enterFrames = (fx) => [
+  { opacity: 0, ...fx.from },
+  { opacity: 1, ...(fx.from.transform ? { transform: 'none' } : {}), ...fx.to },
+]
+// At most this many images on screen at once (holding an arrow key down)
+const MAX_LAYERS = 4
 
 // version changes when the file is overwritten in the editor; the query string
 // busts Chromium's image cache so the new pixels show
@@ -16,7 +42,11 @@ const imageSrc = (path, version) => `${fileUrl(path)}${version ? `?v=${version}`
 export default function SlideShow({ image, version, preload, index, total, transition, transitionDuration, isFullscreen, onToggleFullscreen }) {
   // layers: [{ id, src }] — last entry is the foreground (current) image
   const [layers, setLayers] = useState([])
+  const layersRef = useRef(layers)
+  layersRef.current = layers
   const idRef = useRef(0)
+  const layerEls = useRef(new Map()) // layer id → its element
+  const pendingRef = useRef(null) // { id, below } — the transition the next commit starts
   const [zoom, setZoom] = useState(1)
   const [offset, setOffset] = useState({ x: 0, y: 0 })
   const [isDragging, setIsDragging] = useState(false)
@@ -66,19 +96,35 @@ export default function SlideShow({ image, version, preload, index, total, trans
 
     const show = () => {
       if (cancelled) return
-      setLayers(prev => {
-        const top = prev[prev.length - 1]
-        if (top && top.src === src) return prev // same image already shown — nothing to do
-        const id = ++idRef.current
-        // No backdrop needed for the first image or when transitions are off
-        if (!top || transition === 'none') return [{ id, src }]
-        // The backdrop must be a fully-settled, opaque layer. If the current foreground
-        // is still animating in (two layers present), keep the existing solid backdrop
-        // rather than demoting the half-faded foreground — demoting a mid-animation
-        // layer would snap it to full opacity (the "appears instantly" glitch).
-        const backdrop = prev.length > 1 ? prev[0] : { id: top.id, src: top.src }
-        return [backdrop, { id, src }]
-      })
+      const prev = layersRef.current
+      const top = prev[prev.length - 1]
+      if (top && top.src === src) return // same image already shown — nothing to do
+      const id = ++idRef.current
+      if (transition === 'none') {
+        pendingRef.current = null
+        setLayers([{ id, src }])
+        return
+      }
+      // What is on screen now: each layer's current opacity, transform and filter
+      // (mid-animation values included). Invisible layers are dropped.
+      let below = prev.map((l) => {
+        const el = layerEls.current.get(l.id)
+        const cs = el ? getComputedStyle(el) : null
+        return { ...l, opacity: cs ? parseFloat(cs.opacity) : 0, transform: cs?.transform ?? 'none', filter: cs?.filter ?? 'none' }
+      }).filter((l) => l.opacity > 0.01)
+      const total = below.reduce((s, l) => s + l.opacity, 0)
+      if (below.length > MAX_LAYERS - 1) {
+        // Keep the most visible ones, in their stacking order
+        const keep = new Set([...below].sort((a, b) => b.opacity - a.opacity).slice(0, MAX_LAYERS - 1))
+        below = below.filter((l) => keep.has(l))
+      }
+      // The opacities add up (plus-lighter): keep their sum at what it was, at most 1,
+      // so dropping a faint layer doesn't dim the picture and nothing over-brightens
+      const kept = below.reduce((s, l) => s + l.opacity, 0)
+      const scale = kept > 0 ? Math.min(1, total) / kept : 0
+      for (const l of below) l.opacity *= scale
+      pendingRef.current = { id, below }
+      setLayers([...below.map(({ id, src }) => ({ id, src })), { id, src }])
     }
 
     // Decode off-screen, then mount. A superseding change cancels this pending show.
@@ -109,12 +155,29 @@ export default function SlideShow({ image, version, preload, index, total, trans
     return () => { cancelled = true }
   }, [preloadKey])
 
-  // Once the incoming image finishes animating, drop the backdrop layer beneath it
-  function handleAnimationEnd(endedId) {
-    setLayers(prev =>
-      prev.length > 1 && prev[prev.length - 1].id === endedId ? prev.slice(-1) : prev
-    )
-  }
+  // Start the transition the new layer stack was built for, before it is painted:
+  // the layers underneath fade out from where they are, the new one animates in, and
+  // once it is in, the layers underneath (by then invisible) are dropped.
+  useLayoutEffect(() => {
+    const p = pendingRef.current
+    const front = layers[layers.length - 1]
+    if (!p || !front || front.id !== p.id) return
+    pendingRef.current = null
+    const fx = EFFECTS[transition] ?? EFFECTS.fade
+    const timing = { duration: transitionDuration, easing: fx.easing }
+    for (const l of p.below) {
+      const el = layerEls.current.get(l.id)
+      if (!el) continue
+      el.getAnimations().forEach((a) => a.cancel())
+      el.style.transform = l.transform === 'none' ? '' : l.transform
+      el.style.filter = l.filter === 'none' ? '' : l.filter
+      el.animate([{ opacity: l.opacity }, { opacity: 0 }], { ...timing, fill: 'forwards' })
+    }
+    const el = layerEls.current.get(front.id)
+    if (!el) return
+    el.animate(enterFrames(fx), { ...timing, fill: 'backwards' }).onfinish = () =>
+      setLayers((prev) => (prev.length > 1 && prev[prev.length - 1].id === front.id ? prev.slice(-1) : prev))
+  }, [layers])
 
   // Wheel zoom — passive:false so preventDefault works
   useEffect(() => {
@@ -213,7 +276,6 @@ export default function SlideShow({ image, version, preload, index, total, trans
     <div
       ref={slideshowRef}
       className={`slideshow${isFullscreen ? ' slideshow-fullscreen' : ''}`}
-      style={{ '--transition-duration': `${transitionDuration}ms` }}
     >
       {!image ? (
         <div className="slideshow-placeholder">
@@ -224,16 +286,12 @@ export default function SlideShow({ image, version, preload, index, total, trans
         <>
           {layers.map((layer, i) => {
             const isFront = i === layers.length - 1
-            // The foreground image animates in. A CSS animation only plays on mount,
-            // and each layer keeps a stable key, so a settled layer never replays it.
-            const animating = isFront && transition !== 'none'
-
             return (
               <div
                 key={layer.id}
-                className={`slideshow-layer${animating ? ` layer-enter transition-${transition}` : ''}`}
+                ref={(el) => { if (el) layerEls.current.set(layer.id, el); else layerEls.current.delete(layer.id) }}
+                className="slideshow-layer"
                 style={{ zIndex: i, cursor: isFront ? (isDragging ? 'grabbing' : 'grab') : undefined }}
-                onAnimationEnd={isFront ? () => handleAnimationEnd(layer.id) : undefined}
                 onMouseDown={isFront ? handleMouseDown : undefined}
                 onDoubleClick={isFront ? onToggleFullscreen : undefined}
                 onContextMenu={isFront ? handleContextMenu : undefined}

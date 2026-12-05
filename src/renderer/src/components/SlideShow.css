@@ -3,6 +3,7 @@
   position: relative;
   overflow: hidden;
   background: #000;
+  isolation: isolate; /* the layers blend with each other and the black only */
 }
 
 .slideshow-fullscreen {
@@ -16,6 +17,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  /* Opacities add up, so a crossfade has no dark dip (SlideShow.jsx animates them) */
+  mix-blend-mode: plus-lighter;
 }
 
 .slideshow-img {
@@ -23,66 +26,6 @@
   max-height: 100%;
   object-fit: contain;
   display: block;
-}
-
-/* Enter animations. `both` fill-mode holds the 0 % keyframe from the first paint,
-   so the incoming image is never shown at full opacity before it animates in. */
-.layer-enter {
-  animation-duration: var(--transition-duration);
-  animation-timing-function: ease;
-  animation-fill-mode: both;
-}
-
-.transition-fade        { animation-name: sl-fade; }
-.transition-slide-up    { animation-name: sl-slide-up;    animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-.transition-slide-down  { animation-name: sl-slide-down;  animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-.transition-slide-left  { animation-name: sl-slide-left;  animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-.transition-slide-right { animation-name: sl-slide-right; animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-.transition-zoom-in     { animation-name: sl-zoom-in;     animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1); }
-.transition-zoom-out    { animation-name: sl-zoom-out;    animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1); }
-.transition-blur        { animation-name: sl-blur; }
-.transition-rotate      { animation-name: sl-rotate;      animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1); }
-.transition-flip        { animation-name: sl-flip;        animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-
-@keyframes sl-fade {
-  from { opacity: 0; }
-  to   { opacity: 1; }
-}
-@keyframes sl-slide-up {
-  from { opacity: 0; transform: translateY(60px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-slide-down {
-  from { opacity: 0; transform: translateY(-60px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-slide-left {
-  from { opacity: 0; transform: translateX(60px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-slide-right {
-  from { opacity: 0; transform: translateX(-60px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-zoom-in {
-  from { opacity: 0; transform: scale(1.12); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-zoom-out {
-  from { opacity: 0; transform: scale(0.88); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-blur {
-  from { opacity: 0; filter: blur(18px); }
-  to   { opacity: 1; filter: blur(0); }
-}
-@keyframes sl-rotate {
-  from { opacity: 0; transform: rotate(8deg) scale(0.9); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes sl-flip {
-  from { opacity: 0; transform: perspective(1000px) rotateY(25deg); }
-  to   { opacity: 1; transform: perspective(1000px) rotateY(0deg); }
 }
 
 /* ── Empty placeholder ── */

@@ -149,6 +149,14 @@ images speak for themselves.
     Adjust       the editor. It has two tabs, Crop & Resize and Adjust; the
                  save options at the bottom apply to both.
 
+                 Rotate (at the top of both tabs): turn the picture 90° either
+                 way, flip it horizontally or vertically, and level a tilted
+                 horizon with the Straighten slider (up to 45° either way;
+                 double-click it to reset). Straightening trims the picture to
+                 the largest rectangle that fits inside it, so no empty
+                 corners are left. Rotation is saved together with any crop,
+                 resize and adjustments; Overwrite turns the file itself.
+
                  Crop & Resize: drag the crop box, its corner and edge handles,
                  or draw a new box on the image. You can also type exact X, Y,
                  W and H values. Pick an aspect ratio (Free, Original, 1:1,

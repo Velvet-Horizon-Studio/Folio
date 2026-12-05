@@ -35,8 +35,9 @@ src/renderer/src/
   components/ThumbnailBrowser.jsx← Thumbnail grid, context menu, bulk actions
   components/SlideShow.jsx       ← Main image viewer with transitions and zoom/pan
   components/Controls.jsx        ← Playback controls bar
-  components/ImageEditor.jsx     ← Edit modal: Crop & Resize and Adjust tabs (encode in renderer, save via backend)
+  components/ImageEditor.jsx     ← Edit modal: Rotate section + Crop & Resize and Adjust tabs (encode in renderer, save via backend)
   components/BulkResize.jsx      ← Bulk-bar "Resize…" popover; runs resizes through the worker pool
+  order.js                       ← displayOrder(): the grid's order (folder order, then natural path order), shared by grid and navigation
   thumbnails.js                  ← Worker pool + scheduling: requestThumbnail(), resizeImage()
   imageWorker.js                 ← Web Worker: decode → resize → encode (thumb and bulk resize ops)
   adjust.js                      ← Adjustment sliders/presets + WebGL2 renderer + guided-filter luminance maps
@@ -69,15 +70,17 @@ Components only call `window.folio.*` (set up by `backend.js`, imported first in
 
 `imagesRef` and `currentIndexRef` are kept in sync with their state counterparts so event callbacks (set up once) always see current values.
 
-While `matches` is set, the grid shows only the matches, and `stepIndex()` makes arrow keys, the slideshow and preloading skip the rest; the counters show the position among the matches (`viewIndex` / `viewTotal`). When a search's results don't include the current image, the viewer goes to the first match.
+`images` stays in scan order (Rust byte order, watcher additions appended, renames in place), which is not the grid's order. Arrow keys, the slideshow, preloading and the counters therefore step through `nav` (`makeNav`: `displayOrder()` from `order.js` plus each index's position in it), the same order the grid draws; in shuffle mode they step through the shuffled list itself. "First"/"last" startup use `displayOrder()` too. While `matches` is set, the grid shows only the matches, and `stepIndex()` skips the rest; the counters show the position among the matches (`viewIndex` / `viewTotal`). When a search's results don't include the current image, the viewer goes to the first match in grid order.
 
 `startupBehaviorRef` is a ref kept in sync with `startupBehavior` state so the async scan callback always reads the current value without being in the dependency array.
 
 ### Startup / image restore
 
-Config is loaded once on mount. `lastImagePathRef.current` is set synchronously inside the `.then()` before React processes state updates. The folders effect (`[folders, shuffled]`) reads the ref after the async `scanImages` call resolves.
+Config is loaded once on mount. `lastImagePathRef.current` is set synchronously inside the `.then()` before React processes state updates. The folders effect (`[folders, shuffled]`) reads the ref after the async `scanImages` call resolves (stale scans are dropped via `scanSeq`).
 
-**Important:** `lastImagePath` is only written to config when `images.length > 0` — never while the list is empty (e.g. during the async scan) — to avoid wiping the saved path on every startup.
+The Startup setting applies to the first scan only (`startedRef`): resume finds `lastImagePath` (compared with `normPath`), first/last take the grid's first/last thumbnail (`displayOrder`), and anything not found falls back to the first thumbnail. Later rescans (a folder switched on or off, shuffle toggled) stay on the image that was showing.
+
+**Important:** `save_config` rewrites the whole file, so `lastImagePathRef` always holds the last image shown and is written even while `images` is empty (the scan at startup, every folder off); otherwise the saved path would be wiped.
 
 ### Data folder
 
@@ -95,11 +98,13 @@ Scheduling: a mounted `ThumbnailItem` requests its thumbnail and cancels on unmo
 
 Viewer: `SlideShow` decodes the next and previous images (`preload` from App) once the current one is shown, so arrow keys and the slideshow show them without a decoding delay.
 
+Transitions: each image is a layer; layers blend with `mix-blend-mode: plus-lighter` (`.slideshow` is `isolation: isolate`), so opacities add up. On a change, `show()` snapshots every layer's computed opacity, transform and filter (keeping at most 3, their opacity sum preserved), and a layout effect (before the first paint) freezes them, fades them out from there and animates the new layer in with the Web Animations API (`EFFECTS`), with the same duration and easing; when it finishes, the layers below are dropped. Result: a crossfade without a dark dip, old images beside a narrower new one fade instead of popping, and an interrupted transition continues from what is on screen. Enter animations don't use `fill: forwards`, so nothing (transform, filter) stays on the image afterwards.
+
 F5 (`clear_thumbnail_cache`) deletes the packs of the active folders.
 
 ### Image adjustments
 
-`adjust.js` renders every Adjust slider in one WebGL2 fragment shader. The editor's live preview renders a copy of the image at its on-screen pixel size into a `<canvas>`; saving renders the crop at full resolution into an `OffscreenCanvas`, which then goes through the same `renderOutput` downscale and encode as plain crops (neutral adjustments skip WebGL entirely). HDR and Clarity need local brightness: `luminanceMaps()` runs a self-guided filter on a ≤512 px luminance copy on the CPU, once per image, and uploads its `(a, b)` coefficients as RG16F textures; the shader evaluates `a·L + b` per pixel, which keeps edges halo-free at full resolution. The maps come from the same small copy for preview and export, so the two match. The editor decodes with `premultiplyAlpha: 'none'` so soft alpha edges keep exact colors. React StrictMode mounts effects twice in dev, so the preview renderer's cleanup deletes GL resources but never loses the canvas's context.
+`adjust.js` renders every Adjust slider in one WebGL2 fragment shader. The editor's live preview renders a copy of the image at its on-screen pixel size into a `<canvas>`; saving renders the crop at full resolution into an `OffscreenCanvas`, which then goes through the same `renderOutput` downscale and encode as plain crops (neutral adjustments skip WebGL entirely). HDR and Clarity need local brightness: `luminanceMaps()` runs a self-guided filter on a ≤512 px luminance copy on the CPU, once per image, and uploads its `(a, b)` coefficients as RG16F textures; the shader evaluates `a·L + b` per pixel, which keeps edges halo-free at full resolution. The maps come from the same small copy for preview and export, so the two match. The editor decodes with `premultiplyAlpha: 'none'` so soft alpha edges keep exact colors. Rotation (`orient`: quarter turns, flips, straighten angle; the transform is `R(angle) · Flip · R(turns·90°)`) happens before everything else: `orientedSize()` gives the edited image's size (sides swapped; straightening crops to the largest same-proportion rectangle inside, minus 1 px a side) and crop, resize and the preview all work in those coordinates. `drawOriented()` draws the original at any resolution into that frame: the preview from a stage-sized copy of the original (instant while the slider moves), the luminance maps from the ≤512 px copy (debounced 120 ms; the renderer's `setMaps` swaps them), and the export at full resolution before the adjustments and crop. A turn or flip resets the crop. React StrictMode mounts effects twice in dev, so the preview renderer's cleanup deletes GL resources but never loses the canvas's context.
 
 ### Commands
 
